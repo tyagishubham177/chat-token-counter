@@ -24,9 +24,9 @@ Record any custom settings and keep the original file for any uploaded wallpaper
 
 ## Verify in Chrome
 
-1. On `chrome://extensions`, check that the extension card reads **Chat Workbench** and `2.8.2`. Check for the Jump Brackets icon on the card and in the toolbar’s Extensions menu.
+1. On `chrome://extensions`, check that the extension card reads **Chat Workbench** and `2.8.3`. Check for the Jump Brackets icon on the card and in the toolbar’s Extensions menu.
 2. Open a ChatGPT conversation with several turns. Hover or focus a tick and confirm that the preview matches the turn. Click the tick or press Enter and confirm that the page jumps to that prompt.
-3. Open the pin in a long chat and confirm the list includes the earliest and latest prompts. Check that the conversation returns to your reading position after indexing. Choose an offscreen turn. Repeat in a narrow window and after switching chats.
+3. Open the pin in a long chat and confirm the list includes the earliest and latest prompts. Check that the conversation returns to your reading position after indexing. Jump to an offscreen middle turn from both the pin list and the rail, then confirm it stays in view. Repeat in a narrow window and after switching chats.
 4. Reload a long chat and confirm the conversation stays at ChatGPT’s initial reading position. Open the anchor list to get a full estimate, then reload at the latest turn to check the last-indexed estimate. Type in the composer and confirm the number updates. Cycle through all three views and check that the compact value is centered and the expanded bottle fills from the bottom.
 5. In the Chrome toolbar popup, turn each tool off and on independently and switch the rail between **Left** and **Right**. Reload the page to check that the settings persist.
 6. Turn on **Aurora** and choose **Blue** under **Aurora settings**. Disable **Show wallpaper in chats** and switch between the ChatGPT home screen and a chat. Turn Aurora off and check that the standard ChatGPT appearance returns while the anchor rail and token counter remain available.

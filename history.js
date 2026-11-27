@@ -5,7 +5,10 @@ const MAX_STEPS = 280;
 const PAGE_TIMEOUT_MS = 3_000;
 const SCAN_TIMEOUT_MS = 18_000;
 const JUMP_SETTLE_MS = 250;
-const JUMP_TIMEOUT_MS = 1_400;
+const JUMP_TIMEOUT_MS = 4_000;
+const WINDOW_TIMEOUT_MS = 2_800;
+const SEEK_TIMEOUT_MS = 12_000;
+const MAX_SEEK_PROBES = 18;
 const VIRTUAL_TURN = "[data-virtualized-turn]";
 
 function mergeTurns(index, turns, preferEarlier) {
@@ -68,6 +71,7 @@ function allTurnsMounted(visible) {
 export function createConversationHistory() {
   const listeners = new Set();
   let index = emptyIndex();
+  const positions = new Map();
   let snapshot;
   let transcript;
   let scroller;
@@ -102,6 +106,7 @@ export function createConversationHistory() {
         (nextTranscript && identity && nextIdentity !== identity)) {
       if (operation) operation.cancelled = true;
       index = emptyIndex();
+      positions.clear();
       indexChanged = true;
       complete = false;
       lastPosition = 0;
@@ -119,6 +124,7 @@ export function createConversationHistory() {
       scrollTarget?.addEventListener("scroll", schedule, { passive: true });
     }
     const position = scroller?.scrollTop ?? 0;
+    if (scroller) rememberPositions(scroller);
     const beforeCount = index.order.length;
     const previousTail = index.order.at(-1);
     if (mergeTurns(index, visible, position < lastPosition)) indexChanged = true;
@@ -153,12 +159,18 @@ export function createConversationHistory() {
     return pane === document.scrollingElement ? { top: 0, bottom: innerHeight } : pane.getBoundingClientRect();
   }
 
+  function rememberPositions(pane) {
+    const origin = pane.scrollTop - bounds(pane).top;
+    for (const { id, node } of visible) positions.set(id, origin + node.getBoundingClientRect().top);
+  }
+
   function begin(type) {
     if (!scroller?.clientHeight || !visible.length || operation) return null;
     const pane = scroller;
     const { top } = bounds(pane);
     const reading = visible.findLast(({ node }) => node.getBoundingClientRect().top <= top + 24) || visible[0];
-    const task = { type, pane, transcript, route, id: reading.id,
+    const task = { type, pane, transcript, route, id: reading.id, position: pane.scrollTop,
+      virtual: !!transcript.querySelector(VIRTUAL_TURN),
       fromBottom: pane.scrollHeight - pane.clientHeight - pane.scrollTop,
       offset: reading.node.getBoundingClientRect().top - top, cancelled: false };
     operation = task;
@@ -182,6 +194,7 @@ export function createConversationHistory() {
   function updateWindow(task) {
     if (task.type === "seek" && sameChat(task) && getTranscript() === task.transcript) {
       visible = readExchanges(task.transcript, false);
+      rememberPositions(task.pane);
       return;
     }
     refresh();
@@ -216,21 +229,25 @@ export function createConversationHistory() {
 
   function alignment(pane, node, offset) {
     const desired = pane.scrollTop + node.getBoundingClientRect().top - bounds(pane).top - offset;
-    const maximum = Math.max(0, pane.scrollHeight - pane.clientHeight);
-    return Math.min(maximum, Math.max(0, desired));
+    return clampPosition(pane, desired);
+  }
+
+  function clampPosition(pane, top) {
+    return Math.min(Math.max(0, pane.scrollHeight - pane.clientHeight), Math.max(0, top));
   }
 
   async function settleJump(task, id, offset) {
     const deadline = performance.now() + JUMP_TIMEOUT_MS;
     let stableSince;
     let lastTarget;
-    while (sameChat(task) && !task.cancelled && performance.now() < deadline) {
+    while (sameChat(task) && !task.cancelled) {
       const turn = visible.find((entry) => entry.id === id && entry.node.isConnected && entry.node.getClientRects().length);
       const top = turn && alignment(task.pane, turn.node, offset);
       if (turn && Math.abs(task.pane.scrollTop - top) <= 2) {
         stableSince ??= performance.now();
         if (performance.now() - stableSince >= JUMP_SETTLE_MS) return turn;
       } else {
+        if (performance.now() >= deadline) return null;
         stableSince = undefined;
         if (turn) task.pane.scrollTo({ top, behavior: "instant" });
         // The target can unmount if ChatGPT restores the previous virtual window.
@@ -249,37 +266,81 @@ export function createConversationHistory() {
     return `${pane.scrollHeight}/${visible[0].id}/${visible.at(-1).id}`;
   }
 
-  async function findTurn(task, id, restoring = false) {
-    let previousEdge = "";
-    let stable = 0;
-    for (let step = 0; step < MAX_STEPS && sameChat(task) && (restoring || !task.cancelled); step++) {
-      const turn = visible.find((entry) => entry.id === id);
-      if (turn) return turn;
-      const targetOrder = index.order.indexOf(id);
-      const first = visible.find(({ id }) => index.records.has(id));
-      const firstOrder = index.order.indexOf(first?.id);
-      if (targetOrder < 0) return null;
-      if (firstOrder < 0) {
-        await paint();
-        updateWindow(task);
-        continue;
+  async function waitForWindow(task, id, active, deadline) {
+    const until = Math.min(deadline, performance.now() + WINDOW_TIMEOUT_MS);
+    while (active()) {
+      const turn = visible.find((entry) => entry.id === id && entry.node.isConnected);
+      if (turn) return { turn };
+      const viewport = bounds(task.pane);
+      const middle = (viewport.top + viewport.bottom) / 2;
+      if (!task.virtual && visible.length) return { viewport, middle };
+      const rows = [...task.transcript.querySelectorAll(VIRTUAL_TURN)]
+        .map((node) => node.getBoundingClientRect())
+        .filter((rect) => rect.bottom > viewport.top && rect.top < viewport.bottom);
+      const row = rows.find((rect) => rect.top <= middle && rect.bottom > middle) || rows[0];
+      if (row) return { viewport, middle, row };
+      if (performance.now() >= until) break;
+      await wait(SETTLE_MS);
+      updateWindow(task);
+    }
+    return null;
+  }
+
+  async function findTurn(task, id, offset, restoring = false) {
+    const { pane } = task;
+    const targetOrder = index.order.indexOf(id);
+    if (targetOrder < 0) return null;
+    const active = () => sameChat(task) && (restoring || !task.cancelled);
+    const deadline = performance.now() + (restoring ? WINDOW_TIMEOUT_MS : SEEK_TIMEOUT_MS);
+    let height = pane.scrollHeight;
+    let lower = 0;
+    let upper = clampPosition(pane, height);
+    const indexedTop = positions.get(id);
+    let earlier = indexedTop !== undefined && indexedTop < pane.scrollTop;
+    if (!visible.some((turn) => turn.id === id) && indexedTop !== undefined) {
+      const target = clampPosition(pane, indexedTop - offset);
+      if (Math.abs(target - pane.scrollTop) > 2) await move(task, target);
+    }
+    for (let probe = 0; probe < MAX_SEEK_PROBES && active(); probe++) {
+      const window = await waitForWindow(task, id, active, deadline);
+      if (window?.turn) return window.turn;
+      if (!window || performance.now() >= deadline) break;
+      // ChatGPT can revise estimated row heights as it mounts older replies.
+      if (Math.abs(pane.scrollHeight - height) > pane.clientHeight / 2) {
+        height = pane.scrollHeight;
+        lower = 0;
+        upper = clampPosition(pane, height);
       }
-      const earlier = targetOrder < firstOrder;
-      const edge = edgeKey(task.pane, earlier);
-      stable = edge && edge === previousEdge ? stable + 1 : 0;
-      if (stable >= 3) break;
-      previousEdge = edge;
-      await advance(task, earlier);
+      const known = visible.filter(({ id }) => index.records.has(id));
+      const reference = known.findLast(({ node }) => node.getBoundingClientRect().top <= window.middle) || known[0];
+      let next;
+      if (reference) {
+        earlier = targetOrder < index.order.indexOf(reference.id);
+        if (earlier) upper = Math.min(upper, pane.scrollTop);
+        else lower = Math.max(lower, pane.scrollTop);
+        next = (lower + upper) / 2;
+      } else if (window.row) {
+        // A rendered assistant-only window still provides an edge to advance past.
+        const stride = pane.clientHeight * 0.75;
+        next = pane.scrollTop + (earlier
+          ? Math.min(-stride, window.row.top - window.viewport.bottom)
+          : Math.max(stride, window.row.bottom - window.viewport.top));
+      } else break;
+      next = clampPosition(pane, next);
+      if (upper < lower || Math.abs(next - pane.scrollTop) <= 2) break;
+      await move(task, next);
     }
     return null;
   }
 
   async function restore(task) {
     if (!sameChat(task)) return;
-    const position = task.pane.scrollHeight - task.pane.clientHeight - task.fromBottom;
+    const position = task.type === "seek" && task.position <= 2 ? 0
+      : task.pane.scrollHeight - task.pane.clientHeight - task.fromBottom;
     await move(task, position);
     if (!sameChat(task)) return;
-    const turn = await findTurn(task, task.id, true);
+    if (task.type === "seek" && (task.position <= 2 || task.fromBottom <= 2)) return;
+    const turn = await findTurn(task, task.id, task.offset, true);
     if (turn && sameChat(task)) task.pane.scrollTo({ top: alignment(task.pane, turn.node, task.offset), behavior: "instant" });
     else if (sameChat(task)) task.pane.scrollTo({ top: position, behavior: "instant" });
   }
@@ -346,7 +407,7 @@ export function createConversationHistory() {
     const task = begin("seek");
     if (!task) return null;
     try {
-      const turn = await findTurn(task, id);
+      const turn = await findTurn(task, id, offset);
       const landed = turn && await settleJump(task, id, offset);
       if (landed) return landed;
       await restore(task);
