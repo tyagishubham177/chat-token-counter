@@ -24,7 +24,7 @@ Record any custom settings and keep the original file for any uploaded wallpaper
 
 ## Verify in Chrome
 
-1. On `chrome://extensions`, check that the extension card reads **Chat Workbench** and `2.8.0`. Check for the Jump Brackets icon on the card and in the toolbar’s Extensions menu.
+1. On `chrome://extensions`, check that the extension card reads **Chat Workbench** and `2.8.1`. Check for the Jump Brackets icon on the card and in the toolbar’s Extensions menu.
 2. Open a ChatGPT conversation with several turns. Hover or focus a tick and confirm that the preview matches the turn. Click the tick or press Enter and confirm that the page jumps to that prompt.
 3. Open the pin in a long chat and confirm the list includes the earliest and latest prompts. Check that the conversation returns to your reading position after indexing. Choose an offscreen turn. Repeat in a narrow window and after switching chats.
 4. Reload a long chat and let the counter finish indexing without scrolling or opening the anchor list. Confirm that the count stays stable as you scroll and updates when you type in the composer. Cycle through all three views and check that the compact value is centered and the expanded bottle fills from the bottom.
