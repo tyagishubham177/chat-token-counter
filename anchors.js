@@ -206,6 +206,7 @@ export function startAnchors(signal, history, preferences) {
     const path = route;
     if (!state.complete) {
       const indexing = history.scan();
+      renderPanel();
       closeButton.focus({ preventScroll: true });
       const finished = await indexing;
       if (signal.aborted || path !== route || panel.hidden) return;
@@ -324,7 +325,7 @@ export function startAnchors(signal, history, preferences) {
   signal.addEventListener("abort", () => {
     unsubscribe();
     resize.disconnect();
-    history.cancelScan();
+    if (!panel.hidden) history.cancelScan();
     clearTimeout(highlightTimer);
     cancelAnimationFrame(scrollFrame);
     cancelAnimationFrame(layoutFrame);

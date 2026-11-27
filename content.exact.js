@@ -11,6 +11,8 @@ const composerSelectors = [
 const excludedComposer = '[hidden], [inert], [aria-hidden="true"], [data-message-author-role], [data-rail-chat-transcript]';
 const modes = ["compact", "expanded", "collapsed"];
 const countFormat = new Intl.NumberFormat();
+const bottleCapacity = 256_000;
+const bottleShape = "M15 5h14v12l7 9v49a8 8 0 0 1-8 8H16a8 8 0 0 1-8-8V26l7-9V5Z";
 const emptyHistory = { turns: [], complete: false, scanning: false };
 let tokenizerReady;
 
@@ -41,9 +43,12 @@ export async function startTokenCounter(signal, history) {
     <span id="tc_inner">
       <span id="tc_bottle" aria-hidden="true">
         <svg viewBox="0 0 44 88" fill="none">
-          <path d="M15 5h14v12l7 9v49a8 8 0 0 1-8 8H16a8 8 0 0 1-8-8V26l7-9V5Z" stroke="currentColor" stroke-width="2" opacity=".55"/>
+          <defs><clipPath id="tc_clip"><path d="${bottleShape}"/></clipPath></defs>
+          <g clip-path="url(#tc_clip)">
+            <rect id="tc_liquid" x="8" y="5" width="28" height="78" fill="var(--liq)"/>
+          </g>
+          <path d="${bottleShape}" stroke="currentColor" stroke-width="2" opacity=".55"/>
           <path d="M15 13h14M15 30v37" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity=".28"/>
-          <circle cx="24" cy="55" r="5" fill="var(--liq)"/>
         </svg>
       </span>
       <span id="tc_value">0</span>
@@ -59,6 +64,7 @@ export async function startTokenCounter(signal, history) {
   let draftText;
   let draftCount = 0;
   let conversationCount = 0;
+  let countedTurns;
   let coverage = "draft";
   let mode = 0;
   let frame;
@@ -77,9 +83,12 @@ export async function startTokenCounter(signal, history) {
       scanning: "Indexing chat",
       draft: "Draft only",
     }[coverage];
-    const description = failed ? "Token estimate unavailable" : `${exactDisplay} estimated text tokens · ${scope}`;
-    const display = failed ? "—" : mode === 0 ? compactDisplay : exactDisplay;
+    const description = failed ? "Token estimate unavailable" : coverage === "scanning" ? scope
+      : `${exactDisplay} estimated text tokens · ${scope}`;
+    const display = failed ? "—" : coverage === "scanning" ? "…" : mode === 0 ? compactDisplay : exactDisplay;
     if (valueElement.textContent !== display) valueElement.textContent = display;
+    const fill = String(failed || coverage === "scanning" ? 0 : Math.min(1, total / bottleCapacity));
+    if (widget.style.getPropertyValue("--tc-fill") !== fill) widget.style.setProperty("--tc-fill", fill);
     if (scopeElement.textContent !== (failed ? "Estimate unavailable" : scope)) {
       scopeElement.textContent = failed ? "Estimate unavailable" : scope;
     }
@@ -93,27 +102,30 @@ export async function startTokenCounter(signal, history) {
     try {
       if (includeHistory || failed) {
         const { turns, complete, scanning } = history?.getSnapshot() || emptyHistory;
-        const currentIds = new Set();
-        let total = 0;
-        for (const { id, promptText, replyText } of turns) {
-          if (currentIds.has(id)) continue;
-          currentIds.add(id);
-          let saved = cache.get(id);
-          if (!saved || saved.promptText !== promptText || saved.replyText !== replyText) {
-            const count = countTokens(promptText) + countTokens(replyText);
-            saved = { promptText, replyText, count };
-            cache.set(id, saved);
+        if (!scanning && (turns !== countedTurns || failed)) {
+          const currentIds = new Set();
+          let total = 0;
+          for (const { id, promptText, replyText } of turns) {
+            if (currentIds.has(id)) continue;
+            currentIds.add(id);
+            let saved = cache.get(id);
+            if (!saved || saved.promptText !== promptText || saved.replyText !== replyText) {
+              const count = countTokens(promptText) + countTokens(replyText);
+              saved = { promptText, replyText, count };
+              cache.set(id, saved);
+            }
+            total += saved.count;
           }
-          total += saved.count;
+          for (const id of cache.keys()) {
+            if (!currentIds.has(id)) cache.delete(id);
+          }
+          conversationCount = total;
+          countedTurns = turns;
         }
-        for (const id of cache.keys()) {
-          if (!currentIds.has(id)) cache.delete(id);
-        }
-        conversationCount = total;
         coverage = scanning ? "scanning" : complete ? "complete" : turns.length ? "partial" : "draft";
       }
 
-      composer = findComposer();
+      if (!includeHistory || !composer?.isConnected) composer = findComposer();
       const text = composer?.value ?? (composer?.textContent ? composer.innerText : "");
       if (text !== draftText) {
         draftCount = countTokens(text);
@@ -146,6 +158,7 @@ export async function startTokenCounter(signal, history) {
   document.addEventListener("input", onInput, { passive: true, signal });
   window.navigation?.addEventListener("currententrychange", scheduleDraft, { signal });
   const unsubscribe = history?.subscribe(() => update(true));
+  history?.indexOnLoad(signal);
 
   widget.addEventListener("click", () => {
     widget.classList.remove(`tc-${modes[mode]}`);
