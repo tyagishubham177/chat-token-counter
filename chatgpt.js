@@ -66,13 +66,13 @@ function messageText(node) {
   return (node?.innerText || node?.textContent || "").trim();
 }
 
-export function readExchanges(transcript) {
+export function readExchanges(transcript, includeText = true) {
   const exchanges = [];
   for (const message of readMessages(transcript)) {
     if (message.role === "user") {
       exchanges.push({ id: messageKey(message.node), node: message.node, prompt: message.content,
-        promptText: messageText(message.content), replyText: "" });
-    } else if (message.content && exchanges.length) {
+        promptText: includeText ? messageText(message.content) : "", replyText: "" });
+    } else if (includeText && message.content && exchanges.length) {
       const reply = messageText(message.content);
       if (reply) {
         const turn = exchanges.at(-1);

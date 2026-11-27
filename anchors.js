@@ -47,12 +47,17 @@ export function startAnchors(signal, history, preferences) {
   const paneBounds = () => state.scroller === document.scrollingElement
     ? { left: 0, top: 0, bottom: innerHeight, right: innerWidth }
     : state.scroller?.getBoundingClientRect();
+  function promptOffset(pane) {
+    const header = document.querySelector("#page-header")?.getBoundingClientRect();
+    return header && header.top <= pane.top + 16 ? Math.max(16, header.bottom - pane.top + 16) : 16;
+  }
 
   function markCurrent() {
     if (state.scanning || state.navigating || !state.visible.length) return;
     const bounds = paneBounds();
+    const threshold = bounds.top + promptOffset(bounds) + 4;
     const mounted = state.visible.filter(({ node }) => node.isConnected);
-    const turn = mounted.findLast(({ node }) => node.getBoundingClientRect().top <= bounds.top + 20) || mounted[0];
+    const turn = mounted.findLast(({ node }) => node.getBoundingClientRect().top <= threshold) || mounted[0];
     if (!turn) return;
     const moved = currentId !== turn.id;
     currentId = turn.id;
@@ -143,11 +148,11 @@ export function startAnchors(signal, history, preferences) {
       panel.hidden = false;
       launcher.setAttribute("aria-expanded", "true");
     }
-    const header = document.querySelector("#page-header")?.getBoundingClientRect();
-    const offset = header && header.top <= pane.top + 16 ? Math.max(16, header.bottom - pane.top + 16) : 16;
-    const turn = await history.seek(id, offset);
+    const turn = await history.seek(id, promptOffset(pane));
     if (signal.aborted || path !== route) return;
     if (!turn) {
+      panel.hidden = false;
+      launcher.setAttribute("aria-expanded", "true");
       message = "ChatGPT couldn’t load that turn. Choose another turn or reopen the list to index the chat again.";
       renderPanel();
       return;

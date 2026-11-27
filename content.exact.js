@@ -64,7 +64,9 @@ export async function startTokenCounter(signal, history) {
   let draftText;
   let draftCount = 0;
   let conversationCount = 0;
+  let loadedCount = 0;
   let countedTurns;
+  let savedChat;
   let coverage = "draft";
   let mode = 0;
   let frame;
@@ -73,12 +75,50 @@ export async function startTokenCounter(signal, history) {
   // User-visible text may contain strings that the tokenizer reserves as control markers.
   const countTokens = (text) => text ? encoder.encode(text, [], []).length : 0;
 
+  function savedChatForRoute(route) {
+    if (route !== location.pathname) return undefined;
+    const id = route.match(/\/c\/([\w-]+)\/?$/)?.[1];
+    const key = id && `cwbTokenEstimate:${id}`;
+    if (key === savedChat?.key) return savedChat;
+    savedChat = key ? { key, estimate: undefined, scanRevision: 0 } : undefined;
+    if (!savedChat) return undefined;
+    const chat = savedChat;
+    chrome.storage.local.get(key).then((result) => {
+      if (signal.aborted || chat !== savedChat || location.pathname !== route) return;
+      chat.estimate ??= result[key];
+      update(true);
+    }).catch(() => console.warn("Chat Workbench could not read the last indexed token estimate."));
+    return chat;
+  }
+
+  function applyConversationEstimate({ turns, route, complete, scanRevision, scanning }) {
+    const chat = savedChatForRoute(route);
+    const tailId = turns.at(-1)?.id;
+    const tailCount = cache.get(tailId)?.count;
+    conversationCount = loadedCount;
+    coverage = scanning ? "scanning" : complete ? "complete" : turns.length ? "partial" : "draft";
+    if (!chat || !tailId || tailId.startsWith("node:") || scanning) return;
+    if (complete && scanRevision && chat.scanRevision !== scanRevision) {
+      // Store counts and the last turn's ID. The message text stays in memory.
+      chat.estimate = { total: loadedCount, tailId, tailCount };
+      chat.scanRevision = scanRevision;
+      chrome.storage.local.set({ [chat.key]: chat.estimate }).catch(() => {
+        console.warn("Chat Workbench could not save the indexed token estimate.");
+      });
+    } else if (!complete && chat.estimate?.tailId === tailId && chat.estimate.tailCount === tailCount &&
+        Number.isSafeInteger(chat.estimate.total) && chat.estimate.total >= loadedCount) {
+      conversationCount = chat.estimate.total;
+      coverage = "saved";
+    }
+  }
+
   function render() {
     const total = conversationCount + draftCount;
     const exactDisplay = countFormat.format(total);
     const compactDisplay = total >= 10000 ? `${(total / 1000).toFixed(1)}k` : exactDisplay;
     const scope = {
       complete: "Indexed chat + draft",
+      saved: "Last indexed chat + draft",
       partial: "Partial chat + draft",
       scanning: "Indexing chat",
       draft: "Draft only",
@@ -101,7 +141,8 @@ export async function startTokenCounter(signal, history) {
   function update(includeHistory = false) {
     try {
       if (includeHistory || failed) {
-        const { turns, complete, scanning } = history?.getSnapshot() || emptyHistory;
+        const snapshot = history?.getSnapshot() || emptyHistory;
+        const { turns, scanning } = snapshot;
         if (!scanning && (turns !== countedTurns || failed)) {
           const currentIds = new Set();
           let total = 0;
@@ -119,10 +160,10 @@ export async function startTokenCounter(signal, history) {
           for (const id of cache.keys()) {
             if (!currentIds.has(id)) cache.delete(id);
           }
-          conversationCount = total;
+          loadedCount = total;
           countedTurns = turns;
         }
-        coverage = scanning ? "scanning" : complete ? "complete" : turns.length ? "partial" : "draft";
+        applyConversationEstimate(snapshot);
       }
 
       if (!includeHistory || !composer?.isConnected) composer = findComposer();
@@ -158,7 +199,6 @@ export async function startTokenCounter(signal, history) {
   document.addEventListener("input", onInput, { passive: true, signal });
   window.navigation?.addEventListener("currententrychange", scheduleDraft, { signal });
   const unsubscribe = history?.subscribe(() => update(true));
-  history?.indexOnLoad(signal);
 
   widget.addEventListener("click", () => {
     widget.classList.remove(`tc-${modes[mode]}`);

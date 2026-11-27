@@ -4,6 +4,8 @@ const SETTLE_MS = 80;
 const MAX_STEPS = 280;
 const PAGE_TIMEOUT_MS = 3_000;
 const SCAN_TIMEOUT_MS = 18_000;
+const JUMP_SETTLE_MS = 250;
+const JUMP_TIMEOUT_MS = 1_400;
 const VIRTUAL_TURN = "[data-virtualized-turn]";
 
 function mergeTurns(index, turns, preferEarlier) {
@@ -31,7 +33,7 @@ function mergeTurns(index, turns, preferEarlier) {
   return changed;
 }
 
-const emptyIndex = () => ({ order: [], records: new Map() });
+const emptyIndex = () => ({ order: [], records: new Map(), scanRevision: 0 });
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function paint() {
@@ -76,6 +78,7 @@ export function createConversationHistory() {
   let complete = false;
   let operation;
   let scanPromise;
+  let scanRevision = 0;
   let timer;
   let lastPosition = 0;
   let indexChanged = true;
@@ -83,8 +86,8 @@ export function createConversationHistory() {
   function publish() {
     const turns = indexChanged ? index.order.map((id) => index.records.get(id)) : snapshot.turns;
     indexChanged = false;
-    snapshot = { turns, visible, transcript, scroller,
-      complete, scanning: operation?.type === "scan", navigating: operation?.type === "seek" };
+    snapshot = { turns, visible, transcript, scroller, route, complete, scanRevision: index.scanRevision,
+      scanning: operation?.type === "scan", navigating: operation?.type === "seek" };
     for (const listener of listeners) listener();
   }
 
@@ -150,16 +153,16 @@ export function createConversationHistory() {
     return pane === document.scrollingElement ? { top: 0, bottom: innerHeight } : pane.getBoundingClientRect();
   }
 
-  function begin(type, automatic = false) {
+  function begin(type) {
     if (!scroller?.clientHeight || !visible.length || operation) return null;
     const pane = scroller;
     const { top } = bounds(pane);
     const reading = visible.findLast(({ node }) => node.getBoundingClientRect().top <= top + 24) || visible[0];
     const task = { type, pane, transcript, route, id: reading.id,
       fromBottom: pane.scrollHeight - pane.clientHeight - pane.scrollTop,
-      offset: reading.node.getBoundingClientRect().top - top, cancelled: false, automatic };
+      offset: reading.node.getBoundingClientRect().top - top, cancelled: false };
     operation = task;
-    transcript.classList.add("cwb-indexing");
+    if (type === "scan") transcript.classList.add("cwb-indexing");
     publish();
     return task;
   }
@@ -173,6 +176,14 @@ export function createConversationHistory() {
   async function move(task, top) {
     task.pane.scrollTo({ top, behavior: "instant" });
     await paint();
+    updateWindow(task);
+  }
+
+  function updateWindow(task) {
+    if (task.type === "seek" && sameChat(task) && getTranscript() === task.transcript) {
+      visible = readExchanges(task.transcript, false);
+      return;
+    }
     refresh();
   }
 
@@ -189,8 +200,47 @@ export function createConversationHistory() {
     return earlier ? Math.min(position, fallback) : Math.max(position, fallback);
   }
 
-  function align(pane, node, offset) {
-    pane.scrollTo({ top: pane.scrollTop + node.getBoundingClientRect().top - bounds(pane).top - offset, behavior: "instant" });
+  async function advance(task, earlier) {
+    const { pane } = task;
+    const previous = visible;
+    const start = pane.scrollTop;
+    const direction = earlier ? -1 : 1;
+    await move(task, nextPosition(pane, earlier));
+    const stride = pane.clientHeight * 0.76;
+    if (sameChat(task) && !task.cancelled && (pane.scrollTop - start) * direction > stride + 2 &&
+        !visible.some(({ id }) => previous.some((turn) => turn.id === id))) {
+      // Retry with a viewport-sized step if the virtualizer jumped past the previous window.
+      await move(task, start + stride * direction);
+    }
+  }
+
+  function alignment(pane, node, offset) {
+    const desired = pane.scrollTop + node.getBoundingClientRect().top - bounds(pane).top - offset;
+    const maximum = Math.max(0, pane.scrollHeight - pane.clientHeight);
+    return Math.min(maximum, Math.max(0, desired));
+  }
+
+  async function settleJump(task, id, offset) {
+    const deadline = performance.now() + JUMP_TIMEOUT_MS;
+    let stableSince;
+    let lastTarget;
+    while (sameChat(task) && !task.cancelled && performance.now() < deadline) {
+      const turn = visible.find((entry) => entry.id === id && entry.node.isConnected && entry.node.getClientRects().length);
+      const top = turn && alignment(task.pane, turn.node, offset);
+      if (turn && Math.abs(task.pane.scrollTop - top) <= 2) {
+        stableSince ??= performance.now();
+        if (performance.now() - stableSince >= JUMP_SETTLE_MS) return turn;
+      } else {
+        stableSince = undefined;
+        if (turn) task.pane.scrollTo({ top, behavior: "instant" });
+        // The target can unmount if ChatGPT restores the previous virtual window.
+        else if (lastTarget !== undefined) task.pane.scrollTo({ top: lastTarget, behavior: "instant" });
+      }
+      if (turn) lastTarget = top;
+      await wait(40);
+      updateWindow(task);
+    }
+    return null;
   }
 
   function edgeKey(pane, atTop) {
@@ -206,14 +256,20 @@ export function createConversationHistory() {
       const turn = visible.find((entry) => entry.id === id);
       if (turn) return turn;
       const targetOrder = index.order.indexOf(id);
-      const firstOrder = index.order.indexOf(visible[0]?.id);
-      if (targetOrder < 0 || firstOrder < 0) return null;
+      const first = visible.find(({ id }) => index.records.has(id));
+      const firstOrder = index.order.indexOf(first?.id);
+      if (targetOrder < 0) return null;
+      if (firstOrder < 0) {
+        await paint();
+        updateWindow(task);
+        continue;
+      }
       const earlier = targetOrder < firstOrder;
       const edge = edgeKey(task.pane, earlier);
       stable = edge && edge === previousEdge ? stable + 1 : 0;
       if (stable >= 3) break;
       previousEdge = edge;
-      await move(task, nextPosition(task.pane, earlier));
+      await advance(task, earlier);
     }
     return null;
   }
@@ -224,7 +280,7 @@ export function createConversationHistory() {
     await move(task, position);
     if (!sameChat(task)) return;
     const turn = await findTurn(task, task.id, true);
-    if (turn && sameChat(task)) align(task.pane, turn.node, task.offset);
+    if (turn && sameChat(task)) task.pane.scrollTo({ top: alignment(task.pane, turn.node, task.offset), behavior: "instant" });
     else if (sameChat(task)) task.pane.scrollTo({ top: position, behavior: "instant" });
   }
 
@@ -254,22 +310,14 @@ export function createConversationHistory() {
         mergeTurns(scanned, visible, false);
         const bottom = edgeKey(pane, false);
         if (allTurnsMounted(visible) || (bottom && bottom === previousBottom)) {
+          scanned.scanRevision = ++scanRevision;
           index = scanned;
           indexChanged = true;
           complete = true;
           return true;
         }
         previousBottom = bottom;
-        const previous = visible;
-        const start = pane.scrollTop;
-        const target = nextPosition(pane, false);
-        await move(task, target);
-        const safeStep = start + pane.clientHeight * 0.76;
-        if (active() && pane.scrollTop > safeStep + 2 &&
-            !visible.some(({ id }) => previous.some((turn) => turn.id === id))) {
-          // Without overlap, retry with a viewport-sized step so a virtual window cannot be skipped.
-          await move(task, safeStep);
-        }
+        await advance(task, false);
       }
       return false;
     } finally {
@@ -281,60 +329,26 @@ export function createConversationHistory() {
     }
   }
 
-  function scan(automatic = false) {
-    if (scanPromise) {
-      if (!automatic && operation?.type === "scan") operation.automatic = false;
-      return scanPromise;
-    }
+  function scan() {
+    if (scanPromise) return scanPromise;
     if (complete) return Promise.resolve(true);
-    const task = begin("scan", automatic);
+    const task = begin("scan");
     if (!task) return Promise.resolve(false);
     scanPromise = runScan(task).finally(() => { scanPromise = undefined; });
     return scanPromise;
   }
 
-  function indexOnLoad(signal) {
-    let attemptedTranscript;
-    let attemptedRoute;
-    let pending;
-    function scheduleScan() {
-      if (document.hidden || !transcript || !visible.length || complete || operation || pending ||
-          (attemptedTranscript === transcript && attemptedRoute === route)) return;
-      // Give ChatGPT's own initial scroll restoration a chance to finish.
-      pending = setTimeout(() => {
-        pending = undefined;
-        if (document.hidden || !transcript || !visible.length || complete || operation || route !== location.pathname) return;
-        attemptedTranscript = transcript;
-        attemptedRoute = route;
-        scan(true).catch((error) => console.warn("Chat Workbench could not index the conversation.", error));
-      }, 180);
-    }
-    listeners.add(scheduleScan);
-    document.addEventListener("visibilitychange", scheduleScan, { signal });
-    signal.addEventListener("abort", () => {
-      listeners.delete(scheduleScan);
-      clearTimeout(pending);
-      if (operation?.automatic) operation.cancelled = true;
-    }, { once: true });
-    scheduleScan();
-  }
-
   async function seek(id, offset) {
-    refresh();
-    if (operation || !scroller || !transcript) return null;
-    const direct = visible.find((turn) => turn.id === id);
-    if (direct?.node.isConnected) {
-      align(scroller, direct.node, offset);
-      return direct;
-    }
+    if (operation) return null;
+    if (route !== location.pathname || getTranscript() !== transcript) refresh();
+    else visible = readExchanges(transcript, false);
+    if (!index.records.has(id)) return null;
     const task = begin("seek");
     if (!task) return null;
     try {
       const turn = await findTurn(task, id);
-      if (turn?.node.isConnected && sameChat(task) && !task.cancelled) {
-        align(task.pane, turn.node, offset);
-        return turn;
-      }
+      const landed = turn && await settleJump(task, id, offset);
+      if (landed) return landed;
       await restore(task);
       return null;
     } finally {
@@ -349,7 +363,6 @@ export function createConversationHistory() {
       return () => listeners.delete(listener);
     },
     scan,
-    indexOnLoad,
     seek,
     cancelScan() {
       if (operation?.type === "scan") operation.cancelled = true;
