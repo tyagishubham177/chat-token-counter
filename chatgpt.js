@@ -20,7 +20,7 @@ export function getTranscript() {
 }
 
 export function findScrollContainer(node) {
-  const chatPane = node?.closest('[data-thread-frame-scrollbar="true"]');
+  const chatPane = node?.closest('[data-thread-frame-scrollbar="true"], [data-mcp-app-scroll-host="true"]');
   if (chatPane) return chatPane;
   let fallback;
   for (let parent = node?.parentElement; parent && parent !== document.body; parent = parent.parentElement) {

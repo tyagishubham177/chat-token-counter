@@ -1,4 +1,5 @@
 import { findScrollContainer, getTranscript, readExchanges } from "./chatgpt.js";
+import { createTranscriptIndex, mergeTurns } from "./transcript-index.js";
 
 const SETTLE_MS = 80;
 const MAX_STEPS = 280;
@@ -10,33 +11,9 @@ const WINDOW_TIMEOUT_MS = 2_800;
 const SEEK_TIMEOUT_MS = 12_000;
 const MAX_SEEK_PROBES = 18;
 const VIRTUAL_TURN = "[data-virtualized-turn]";
-
-function mergeTurns(index, turns, preferEarlier) {
-  let changed = false;
-  for (let i = 0; i < turns.length; i++) {
-    const turn = turns[i];
-    const prior = index.records.get(turn.id);
-    if (!prior) {
-      const previous = turns[i - 1]?.id;
-      if (index.order.length === 0 || previous === index.order.at(-1)) {
-        index.order.push(turn.id);
-      } else {
-        const next = !previous && turns.find(({ id }) => index.records.has(id))?.id;
-        const at = previous ? index.order.indexOf(previous) + 1
-          : next ? index.order.indexOf(next) : preferEarlier ? 0 : index.order.length;
-        index.order.splice(at, 0, turn.id);
-      }
-    }
-    const replyText = turn.replyText || prior?.replyText || "";
-    if (!prior || prior.promptText !== turn.promptText || prior.replyText !== replyText) {
-      index.records.set(turn.id, { id: turn.id, promptText: turn.promptText, replyText });
-      changed = true;
-    }
-  }
-  return changed;
-}
-
-const emptyIndex = () => ({ order: [], records: new Map(), scanRevision: 0 });
+const scopeAttributes = ["data-chatgpt-conversation-selection-target", "hidden", "aria-hidden", "inert"];
+const messageAttributes = [...scopeAttributes, "data-message-id", "data-message-author-role",
+  "data-chatgpt-search-unit-key", "data-chatgpt-search-message-ids", "data-turn-key"];
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function paint() {
@@ -59,45 +36,61 @@ function hasOlderMessages(transcript) {
   return status?.getClientRects().length > 0;
 }
 
-function allTurnsMounted(visible) {
+function virtualFrame(visible) {
   const first = visible[0]?.node.closest(VIRTUAL_TURN);
   const mounted = first?.parentElement;
   const spacer = mounted?.parentElement;
-  return parseFloat(spacer?.style.height) > 0 &&
-    Math.abs(parseFloat(mounted.style.marginTop)) <= 2 &&
-    mounted.getBoundingClientRect().height >= spacer.getBoundingClientRect().height - 2;
+  const offset = parseFloat(mounted?.style.marginTop);
+  if (!Number.isFinite(offset) || !(parseFloat(spacer?.style.height) > 0)) return null;
+  const extent = spacer.getBoundingClientRect();
+  return {
+    atStart: Math.abs(offset) <= 2,
+    atEnd: offset + mounted.getBoundingClientRect().height >= extent.height - 2,
+    end: extent.bottom,
+  };
 }
 
 export function createConversationHistory() {
   const listeners = new Set();
-  let index = emptyIndex();
+  let index = createTranscriptIndex();
   const positions = new Map();
-  let snapshot;
-  let transcript;
-  let scroller;
-  let scrollTarget;
+  let transcript = null;
+  let observedParent;
+  let scroller = null;
   let route = location.pathname;
   let identity;
   let visible = [];
   let complete = false;
+  let snapshot = { turns: [], visible, transcript, scroller, route, complete, scanRevision: 0,
+    scanning: false, navigating: false };
   let operation;
   let scanPromise;
   let scanRevision = 0;
-  let timer;
-  let lastPosition = 0;
-  let indexChanged = true;
+  let idle;
+  let disposed = false;
+  let indexChanged = false;
 
   function publish() {
+    const scanning = operation?.type === "scan";
+    const navigating = operation?.type === "seek";
+    const unchangedNodes = visible.length === snapshot.visible.length &&
+      visible.every(({ id, node, prompt }, i) => {
+        const previous = snapshot.visible[i];
+        return id === previous.id && node === previous.node && prompt === previous.prompt;
+      });
+    if (!indexChanged && unchangedNodes && route === snapshot.route && transcript === snapshot.transcript &&
+        scroller === snapshot.scroller && complete === snapshot.complete && index.scanRevision === snapshot.scanRevision &&
+        scanning === snapshot.scanning && navigating === snapshot.navigating) return;
     const turns = indexChanged ? index.order.map((id) => index.records.get(id)) : snapshot.turns;
+    snapshot = { turns, visible, transcript, scroller, route, complete, scanRevision: index.scanRevision, scanning, navigating };
     indexChanged = false;
-    snapshot = { turns, visible, transcript, scroller, route, complete, scanRevision: index.scanRevision,
-      scanning: operation?.type === "scan", navigating: operation?.type === "seek" };
     for (const listener of listeners) listener();
   }
 
   function refresh() {
-    clearTimeout(timer);
-    timer = undefined;
+    if (idle !== undefined) cancelIdleCallback(idle);
+    idle = undefined;
+    if (disposed && !operation) return;
     const nextTranscript = getTranscript();
     const previousTranscript = transcript;
     const nextIdentity = nextTranscript?.getAttribute("data-chatgpt-conversation-selection-target") || location.pathname;
@@ -105,50 +98,57 @@ export function createConversationHistory() {
     if ((changedRoute && (nextTranscript !== transcript || nextIdentity !== identity)) ||
         (nextTranscript && identity && nextIdentity !== identity)) {
       if (operation) operation.cancelled = true;
-      index = emptyIndex();
+      index = createTranscriptIndex();
       positions.clear();
       indexChanged = true;
       complete = false;
-      lastPosition = 0;
     }
     route = location.pathname;
     transcript = nextTranscript;
     if (nextTranscript || changedRoute) identity = nextIdentity;
+    if (!disposed && (transcript !== previousTranscript || transcript?.parentElement !== observedParent)) {
+      watchTranscript();
+    }
     visible = readExchanges(transcript);
-    const nextScroller = visible.length ? findScrollContainer(visible[0].node)
-      : nextTranscript && nextTranscript === previousTranscript ? scroller : null;
-    if (scroller !== nextScroller) {
-      scrollTarget?.removeEventListener("scroll", schedule);
-      scroller = nextScroller;
-      scrollTarget = scroller === document.scrollingElement ? document : scroller;
-      scrollTarget?.addEventListener("scroll", schedule, { passive: true });
+    if (transcript !== previousTranscript || (visible.length && !scroller?.contains(visible[0].node))) {
+      scroller = visible.length ? findScrollContainer(visible[0].node) : null;
     }
-    const position = scroller?.scrollTop ?? 0;
-    if (scroller) rememberPositions(scroller);
-    const beforeCount = index.order.length;
-    const previousTail = index.order.at(-1);
-    if (mergeTurns(index, visible, position < lastPosition)) indexChanged = true;
-    if (complete && index.order.length !== beforeCount && index.order[beforeCount - 1] !== previousTail) {
-      complete = false;
-    }
+    const frame = recordWindow();
     if (!complete && !operation && scroller && visible.length && !hasOlderMessages(transcript) &&
-        (allTurnsMounted(visible) || scroller.scrollHeight <= scroller.clientHeight + 2)) {
+        ((frame?.atStart && frame.atEnd) || scroller.scrollHeight <= scroller.clientHeight + 2)) {
       complete = true;
     }
-    lastPosition = position;
     if (!operation || changedRoute || transcript !== previousTranscript) publish();
   }
 
   function schedule() {
-    if (operation && operation.route === location.pathname) return;
-    timer ??= setTimeout(refresh, SETTLE_MS);
+    if (disposed || (operation && operation.route === location.pathname)) return;
+    idle ??= requestIdleCallback(refresh, { timeout: 320 });
   }
 
-  const observer = new MutationObserver(schedule);
-  observer.observe(document.body, { childList: true, subtree: true, characterData: true,
-    attributeFilter: ["data-chatgpt-conversation-selection-target", "hidden", "aria-hidden"] });
+  const observer = new MutationObserver((records) => {
+    if (!transcript?.isConnected || transcript.parentElement !== observedParent || route !== location.pathname ||
+        records.some(({ type, target }) => transcript.contains(target) ||
+          (type === "attributes" && target.contains(transcript)))) schedule();
+  });
+
+  function watchTranscript() {
+    observer.disconnect();
+    observedParent = transcript?.parentElement;
+    if (!transcript) {
+      observer.observe(document.body, { childList: true, subtree: true, attributeFilter: scopeAttributes });
+      return;
+    }
+    observer.observe(transcript, { childList: true, subtree: true, characterData: true, attributeFilter: messageAttributes });
+    // Observe the direct ancestor chain so React can replace or hide the transcript.
+    for (let parent = transcript.parentElement; parent; parent = parent.parentElement) {
+      observer.observe(parent, { childList: true, attributeFilter: scopeAttributes });
+    }
+  }
+
+  watchTranscript();
   window.navigation?.addEventListener("currententrychange", schedule);
-  refresh();
+  schedule();
 
   function sameChat(task) {
     return location.pathname === task.route && task.transcript.isConnected &&
@@ -159,9 +159,36 @@ export function createConversationHistory() {
     return pane === document.scrollingElement ? { top: 0, bottom: innerHeight } : pane.getBoundingClientRect();
   }
 
-  function rememberPositions(pane) {
-    const origin = pane.scrollTop - bounds(pane).top;
-    for (const { id, node } of visible) positions.set(id, origin + node.getBoundingClientRect().top);
+  function rememberPositions(pane, frame) {
+    const paneTop = bounds(pane).top;
+    const origin = pane.scrollTop - paneTop;
+    const end = frame?.end ?? pane.scrollHeight - origin;
+    for (const { id, node } of visible) {
+      const nodeTop = node.getBoundingClientRect().top;
+      positions.set(id, { top: origin + nodeTop, fromEnd: end - nodeTop });
+    }
+  }
+
+  function recordWindow() {
+    if (!scroller || !visible.length) return null;
+    const frame = virtualFrame(visible);
+    rememberPositions(scroller, frame);
+    const previousTail = index.order.at(-1);
+    const beforeCount = index.order.length;
+    if (mergeTurns(index, visible, ({ order }, mounted) => {
+      if (frame?.atStart && !frame.atEnd) return 0;
+      if (frame?.atEnd && !frame.atStart) return order.length;
+      // Older pages can shift scrollTop forward. Distance from the end survives a prepend.
+      const first = positions.get(mounted[0].id).fromEnd;
+      const last = positions.get(mounted.at(-1).id).fromEnd;
+      const midpoint = (first + last) / 2;
+      const after = order.findIndex((id) => positions.get(id)?.fromEnd < midpoint);
+      return after === -1 ? order.length : after;
+    })) indexChanged = true;
+    if (complete && index.order.length !== beforeCount && index.order[beforeCount - 1] !== previousTail) {
+      complete = false;
+    }
+    return frame;
   }
 
   function begin(type) {
@@ -192,39 +219,36 @@ export function createConversationHistory() {
   }
 
   function updateWindow(task) {
-    if (task.type === "seek" && sameChat(task) && getTranscript() === task.transcript) {
+    if (sameChat(task) && getTranscript() === task.transcript) {
       visible = readExchanges(task.transcript, false);
-      rememberPositions(task.pane);
+      if (task.type === "seek") rememberPositions(task.pane, virtualFrame(visible));
       return;
     }
     refresh();
   }
 
-  function nextPosition(pane, earlier) {
+  function nextPosition(pane) {
     const stride = pane.clientHeight * 0.76;
-    const turn = earlier ? visible[0] : visible.at(-1);
-    const row = turn?.node.closest(VIRTUAL_TURN)?.getBoundingClientRect();
-    const fallback = pane.scrollTop + (earlier ? -stride : stride);
+    const row = visible.at(-1)?.node.closest(VIRTUAL_TURN)?.getBoundingClientRect();
+    const fallback = pane.scrollTop + stride;
     if (!row) return fallback;
-    const edge = earlier ? row.top : row.bottom;
-    const position = pane.scrollTop + edge - bounds(pane).top -
-      pane.clientHeight * (earlier ? 0.25 : 0.75);
     // Land near the end of an already indexed range, even if a reply spans many screens.
-    return earlier ? Math.min(position, fallback) : Math.max(position, fallback);
+    return Math.max(pane.scrollTop + row.bottom - bounds(pane).top - pane.clientHeight * 0.75, fallback);
   }
 
-  async function advance(task, earlier) {
+  async function advance(task, active, deadline) {
     const { pane } = task;
     const previous = visible;
     const start = pane.scrollTop;
-    const direction = earlier ? -1 : 1;
-    await move(task, nextPosition(pane, earlier));
+    await move(task, nextPosition(pane));
+    if (!await waitForWindow(task, undefined, active, deadline)) return false;
     const stride = pane.clientHeight * 0.76;
-    if (sameChat(task) && !task.cancelled && (pane.scrollTop - start) * direction > stride + 2 &&
+    if (active() && pane.scrollTop - start > stride + 2 &&
         !visible.some(({ id }) => previous.some((turn) => turn.id === id))) {
       // Retry with a viewport-sized step if the virtualizer jumped past the previous window.
-      await move(task, start + stride * direction);
+      await move(task, start + stride);
     }
+    return true;
   }
 
   function alignment(pane, node, offset) {
@@ -263,13 +287,15 @@ export function createConversationHistory() {
   function edgeKey(pane, atTop) {
     const maximum = Math.max(0, pane.scrollHeight - pane.clientHeight);
     if (!visible.length || Math.abs((atTop ? 0 : maximum) - pane.scrollTop) > 2) return "";
+    const frame = virtualFrame(visible);
+    if (atTop && frame && !frame.atStart) return "";
     return `${pane.scrollHeight}/${visible[0].id}/${visible.at(-1).id}`;
   }
 
   async function waitForWindow(task, id, active, deadline) {
     const until = Math.min(deadline, performance.now() + WINDOW_TIMEOUT_MS);
     while (active()) {
-      const turn = visible.find((entry) => entry.id === id && entry.node.isConnected);
+      const turn = id && visible.find((entry) => entry.id === id && entry.node.isConnected);
       if (turn) return { turn };
       const viewport = bounds(task.pane);
       const middle = (viewport.top + viewport.bottom) / 2;
@@ -288,14 +314,14 @@ export function createConversationHistory() {
 
   async function findTurn(task, id, offset, restoring = false) {
     const { pane } = task;
-    const targetOrder = index.order.indexOf(id);
-    if (targetOrder < 0) return null;
+    const targetOrder = index.ranks.get(id);
+    if (targetOrder === undefined) return null;
     const active = () => sameChat(task) && (restoring || !task.cancelled);
     const deadline = performance.now() + (restoring ? WINDOW_TIMEOUT_MS : SEEK_TIMEOUT_MS);
     let height = pane.scrollHeight;
     let lower = 0;
     let upper = clampPosition(pane, height);
-    const indexedTop = positions.get(id);
+    const indexedTop = positions.get(id)?.top;
     let earlier = indexedTop !== undefined && indexedTop < pane.scrollTop;
     if (!visible.some((turn) => turn.id === id) && indexedTop !== undefined) {
       const target = clampPosition(pane, indexedTop - offset);
@@ -315,7 +341,7 @@ export function createConversationHistory() {
       const reference = known.findLast(({ node }) => node.getBoundingClientRect().top <= window.middle) || known[0];
       let next;
       if (reference) {
-        earlier = targetOrder < index.order.indexOf(reference.id);
+        earlier = targetOrder < index.ranks.get(reference.id);
         if (earlier) upper = Math.min(upper, pane.scrollTop);
         else lower = Math.max(lower, pane.scrollTop);
         next = (lower + upper) / 2;
@@ -347,7 +373,7 @@ export function createConversationHistory() {
 
   async function runScan(task) {
     const pane = task.pane;
-    const scanned = emptyIndex();
+    const scanned = createTranscriptIndex();
     const deadline = performance.now() + SCAN_TIMEOUT_MS;
     const active = () => sameChat(task) && !task.cancelled && performance.now() < deadline;
     try {
@@ -357,7 +383,8 @@ export function createConversationHistory() {
       while (active()) {
         await move(task, 0);
         if (!active()) return false;
-        if (edgeKey(pane, true) && !hasOlderMessages(task.transcript)) break;
+        const mounted = await waitForWindow(task, undefined, active, pageDeadline);
+        if (mounted && edgeKey(pane, true) && !hasOlderMessages(task.transcript)) break;
         if (pane.scrollHeight !== pageHeight) {
           pageHeight = pane.scrollHeight;
           pageDeadline = performance.now() + PAGE_TIMEOUT_MS;
@@ -368,9 +395,12 @@ export function createConversationHistory() {
 
       let previousBottom = "";
       for (let step = 0; step < MAX_STEPS && active(); step++) {
-        mergeTurns(scanned, visible, false);
+        if (!await waitForWindow(task, undefined, active, deadline)) break;
+        visible = readExchanges(task.transcript);
+        const frame = recordWindow();
+        mergeTurns(scanned, visible);
         const bottom = edgeKey(pane, false);
-        if (allTurnsMounted(visible) || (bottom && bottom === previousBottom)) {
+        if ((frame?.atStart && frame.atEnd) || (bottom && bottom === previousBottom)) {
           scanned.scanRevision = ++scanRevision;
           index = scanned;
           indexChanged = true;
@@ -378,7 +408,7 @@ export function createConversationHistory() {
           return true;
         }
         previousBottom = bottom;
-        await advance(task, false);
+        if (!await advance(task, active, deadline)) break;
       }
       return false;
     } finally {
@@ -427,6 +457,15 @@ export function createConversationHistory() {
     seek,
     cancelScan() {
       if (operation?.type === "scan") operation.cancelled = true;
+    },
+    dispose() {
+      disposed = true;
+      if (idle !== undefined) cancelIdleCallback(idle);
+      idle = undefined;
+      observer.disconnect();
+      window.navigation?.removeEventListener("currententrychange", schedule);
+      if (operation) operation.cancelled = true;
+      listeners.clear();
     },
   };
 }

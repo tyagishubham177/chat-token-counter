@@ -1,6 +1,3 @@
-import { init, Tiktoken } from "@dqbd/tiktoken/lite/init";
-import wasm from "@dqbd/tiktoken/lite/tiktoken_bg.wasm";
-import o200k from "@dqbd/tiktoken/encoders/o200k_base.json";
 import { version } from "./manifest.json";
 
 const composerSelectors = [
@@ -14,7 +11,6 @@ const countFormat = new Intl.NumberFormat();
 const bottleCapacity = 256_000;
 const bottleShape = "M15 5h14v12l7 9v49a8 8 0 0 1-8 8H16a8 8 0 0 1-8-8V26l7-9V5Z";
 const emptyHistory = { turns: [], complete: false, scanning: false };
-let tokenizerReady;
 
 function findComposer() {
   for (const selector of composerSelectors) {
@@ -25,15 +21,15 @@ function findComposer() {
   return null;
 }
 
-export async function startTokenCounter(signal, history) {
-  tokenizerReady ??= init((imports) => WebAssembly.instantiate(wasm, imports)).catch((error) => {
-    tokenizerReady = undefined;
-    throw error;
-  });
-  await tokenizerReady;
-  if (signal.aborted) return;
+async function countTokens(texts) {
+  const response = await chrome.runtime.sendMessage({ type: "cwb-count-tokens", texts });
+  if (!Array.isArray(response?.counts) || response.counts.length !== texts.length) {
+    throw new Error("The token counter worker did not return the expected counts.");
+  }
+  return response.counts;
+}
 
-  const encoder = new Tiktoken(o200k.bpe_ranks, o200k.special_tokens, o200k.pat_str);
+export function startTokenCounter(signal, history) {
   const widget = document.createElement("button");
   widget.type = "button";
   widget.id = "tc_widget";
@@ -59,21 +55,23 @@ export async function startTokenCounter(signal, history) {
 
   const valueElement = widget.querySelector("#tc_value");
   const scopeElement = widget.querySelector("#tc_scope");
-  const cache = new Map();
+  let cache = new Map();
   let composer;
-  let draftText;
+  let composerDirty = true;
+  let draftDirty = true;
+  let pendingDraft = "";
+  let draftText = "";
   let draftCount = 0;
   let conversationCount = 0;
   let loadedCount = 0;
   let countedTurns;
   let savedChat;
-  let coverage = "draft";
+  let coverage = "estimating";
   let mode = 0;
-  let frame;
+  let idle;
+  let updating = false;
+  let queued = false;
   let failed = false;
-
-  // User-visible text may contain strings that the tokenizer reserves as control markers.
-  const countTokens = (text) => text ? encoder.encode(text, [], []).length : 0;
 
   function savedChatForRoute(route) {
     if (route !== location.pathname) return undefined;
@@ -86,7 +84,7 @@ export async function startTokenCounter(signal, history) {
     chrome.storage.local.get(key).then((result) => {
       if (signal.aborted || chat !== savedChat || location.pathname !== route) return;
       chat.estimate ??= result[key];
-      update(true);
+      scheduleUpdate();
     }).catch(() => console.warn("Chat Workbench could not read the last indexed token estimate."));
     return chat;
   }
@@ -121,84 +119,136 @@ export async function startTokenCounter(signal, history) {
       saved: "Last indexed chat + draft",
       partial: "Partial chat + draft",
       scanning: "Indexing chat",
+      estimating: "Estimating text tokens",
       draft: "Draft only",
     }[coverage];
-    const description = failed ? "Token estimate unavailable" : coverage === "scanning" ? scope
+    const pending = coverage === "scanning" || coverage === "estimating";
+    const description = failed ? "Token estimate unavailable" : pending ? scope
       : `${exactDisplay} estimated text tokens · ${scope}`;
-    const display = failed ? "—" : coverage === "scanning" ? "…" : mode === 0 ? compactDisplay : exactDisplay;
+    const display = failed ? "—" : pending ? "…" : mode === 0 ? compactDisplay : exactDisplay;
     if (valueElement.textContent !== display) valueElement.textContent = display;
-    const fill = String(failed || coverage === "scanning" ? 0 : Math.min(1, total / bottleCapacity));
+    const fill = String(failed || pending ? 0 : Math.min(1, total / bottleCapacity));
     if (widget.style.getPropertyValue("--tc-fill") !== fill) widget.style.setProperty("--tc-fill", fill);
     if (scopeElement.textContent !== (failed ? "Estimate unavailable" : scope)) {
       scopeElement.textContent = failed ? "Estimate unavailable" : scope;
     }
-    widget.dataset.coverage = failed ? "unavailable" : coverage;
-    widget.dataset.state = !failed && (total || coverage !== "draft") ? "counting" : "ready";
-    widget.title = description;
-    widget.setAttribute("aria-label", `Token counter. ${description}`);
+    const nextCoverage = failed ? "unavailable" : coverage;
+    if (widget.dataset.coverage !== nextCoverage) widget.dataset.coverage = nextCoverage;
+    const state = !failed && (total || coverage !== "draft") ? "counting" : "ready";
+    if (widget.dataset.state !== state) widget.dataset.state = state;
+    if (widget.title !== description) {
+      widget.title = description;
+      widget.setAttribute("aria-label", `Token counter. ${description}`);
+    }
   }
 
-  function update(includeHistory = false) {
-    try {
-      if (includeHistory || failed) {
-        const snapshot = history?.getSnapshot() || emptyHistory;
-        const { turns, scanning } = snapshot;
-        if (!scanning && (turns !== countedTurns || failed)) {
-          const currentIds = new Set();
-          let total = 0;
-          for (const { id, promptText, replyText } of turns) {
-            if (currentIds.has(id)) continue;
-            currentIds.add(id);
-            let saved = cache.get(id);
-            if (!saved || saved.promptText !== promptText || saved.replyText !== replyText) {
-              const count = countTokens(promptText) + countTokens(replyText);
-              saved = { promptText, replyText, count };
-              cache.set(id, saved);
-            }
-            total += saved.count;
-          }
-          for (const id of cache.keys()) {
-            if (!currentIds.has(id)) cache.delete(id);
-          }
-          loadedCount = total;
-          countedTurns = turns;
-        }
-        applyConversationEstimate(snapshot);
+  function readDraft() {
+    if (composerDirty || !composer?.isConnected) {
+      const next = findComposer();
+      composerDirty = false;
+      if (next !== composer) {
+        composerObserver.disconnect();
+        composer = next;
+        if (composer) composerObserver.observe(composer, { subtree: true, childList: true, characterData: true });
+        draftDirty = true;
       }
-
-      if (!includeHistory || !composer?.isConnected) composer = findComposer();
-      const text = composer?.value ?? (composer?.textContent ? composer.innerText : "");
-      if (text !== draftText) {
-        draftCount = countTokens(text);
-        draftText = text;
-      }
-      failed = false;
-    } catch {
-      if (!failed) console.warn("Chat Workbench could not estimate the token count.");
-      failed = true;
     }
+    if (composer?.value !== undefined) return composer.value;
+    if (draftDirty) {
+      pendingDraft = composer?.textContent ? composer.innerText : "";
+      draftDirty = false;
+    }
+    return pendingDraft;
+  }
+
+  async function update() {
+    const snapshot = history?.getSnapshot() || emptyHistory;
+    if (snapshot.scanning) {
+      applyConversationEstimate(snapshot);
+      failed = false;
+      render();
+      return;
+    }
+    const draft = readDraft();
+    const texts = [];
+    const nextCache = snapshot.turns === countedTurns ? cache : new Map();
+    if (nextCache !== cache) {
+      for (const { id, promptText, replyText } of snapshot.turns) {
+        if (nextCache.has(id)) continue;
+        const saved = cache.get(id);
+        if (saved && saved.promptText === promptText && saved.replyText === replyText) {
+          nextCache.set(id, saved);
+        } else {
+          nextCache.set(id, { promptText, replyText, offset: texts.length });
+          texts.push(promptText, replyText);
+        }
+      }
+    }
+    const draftOffset = draft && draft !== draftText ? texts.push(draft) - 1 : -1;
+    const counts = texts.length ? await countTokens(texts) : [];
+    const latest = history?.getSnapshot() || emptyHistory;
+    if (signal.aborted || snapshot.route !== latest.route || (snapshot.route && snapshot.route !== location.pathname)) return;
+
+    if (nextCache !== cache) {
+      let total = 0;
+      for (const [id, entry] of nextCache) {
+        const { promptText, replyText, count, offset } = entry;
+        const tokens = count ?? counts[offset] + counts[offset + 1];
+        if (count === undefined) nextCache.set(id, { promptText, replyText, count: tokens });
+        total += tokens;
+      }
+      cache = nextCache;
+      countedTurns = snapshot.turns;
+      loadedCount = total;
+    }
+    if (draft !== draftText) {
+      draftCount = draftOffset === -1 ? 0 : counts[draftOffset];
+      draftText = draft;
+    }
+    applyConversationEstimate(latest.scanning ? latest : snapshot);
+    failed = false;
     render();
   }
 
-  const onInput = (event) => {
-    if (!composer?.isConnected) composer = findComposer();
-    if (composer?.contains(event.target)) update();
-  };
-  const scheduleDraft = () => {
-    if (frame !== undefined) return;
-    frame = requestAnimationFrame(() => {
-      frame = undefined;
-      update();
-    });
-  };
-  const observer = new MutationObserver((records) => {
-    if (!composer?.isConnected || records.some(({ target }) =>
-      composer.contains(target) || (target instanceof Element && target.contains(composer)))) scheduleDraft();
-  });
-  observer.observe(document.body, { subtree: true, childList: true, characterData: true });
-  document.addEventListener("input", onInput, { passive: true, signal });
-  window.navigation?.addEventListener("currententrychange", scheduleDraft, { signal });
-  const unsubscribe = history?.subscribe(() => update(true));
+  function scheduleUpdate() {
+    if (signal.aborted) return;
+    queued = true;
+    if (updating || idle !== undefined) return;
+    idle = requestIdleCallback(() => {
+      idle = undefined;
+      queued = false;
+      updating = true;
+      update().catch(() => {
+        if (signal.aborted) return;
+        if (!failed) console.warn("Chat Workbench could not estimate the token count.");
+        failed = true;
+        render();
+      }).finally(() => {
+        updating = false;
+        if (queued) scheduleUpdate();
+      });
+    }, { timeout: 300 });
+  }
+
+  function scheduleDraft() {
+    draftDirty = true;
+    scheduleUpdate();
+  }
+  const composerObserver = new MutationObserver(scheduleDraft);
+  function onComposerEvent({ target }) {
+    if (composer?.contains(target)) scheduleDraft();
+    else if (target instanceof Element && composerSelectors.some((selector) => target.closest(selector))) {
+      composerDirty = true;
+      scheduleDraft();
+    }
+  }
+  document.addEventListener("input", onComposerEvent, { passive: true, signal });
+  document.addEventListener("focusin", onComposerEvent, { passive: true, signal });
+  window.navigation?.addEventListener("currententrychange", () => {
+    composerDirty = true;
+    scheduleDraft();
+  }, { signal });
+  const unsubscribe = history?.subscribe(scheduleUpdate);
 
   widget.addEventListener("click", () => {
     widget.classList.remove(`tc-${modes[mode]}`);
@@ -209,11 +259,11 @@ export async function startTokenCounter(signal, history) {
   });
 
   signal.addEventListener("abort", () => {
-    observer.disconnect();
+    composerObserver.disconnect();
     unsubscribe?.();
-    cancelAnimationFrame(frame);
+    if (idle !== undefined) cancelIdleCallback(idle);
     widget.remove();
-    encoder.free();
   }, { once: true });
-  update(true);
+  render();
+  scheduleUpdate();
 }

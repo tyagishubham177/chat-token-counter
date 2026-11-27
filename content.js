@@ -25,6 +25,15 @@ if (!window.__CHAT_WORKBENCH_INJECTED__) {
   let updateAnchors;
   let updateAurora;
 
+  function stop(key) {
+    active.get(key)?.abort();
+    active.delete(key);
+    if (!active.has("anchorsEnabled") && !active.has("counterEnabled")) {
+      history?.dispose();
+      history = undefined;
+    }
+  }
+
   function apply(key, value) {
     preferences[key] = key === AURORA_WALLPAPER_KEY
       ? normalizeWallpaper(value)
@@ -38,8 +47,7 @@ if (!window.__CHAT_WORKBENCH_INJECTED__) {
       return;
     }
     if (!preferences[key]) {
-      active.get(key)?.abort();
-      active.delete(key);
+      stop(key);
       return;
     }
     if (active.has(key)) return;
@@ -47,8 +55,7 @@ if (!window.__CHAT_WORKBENCH_INJECTED__) {
     active.set(key, controller);
     const failed = (error) => {
       if (controller.signal.aborted) return;
-      controller.abort();
-      active.delete(key);
+      stop(key);
       console.error("Chat Workbench could not start " + key, error);
     };
     try {

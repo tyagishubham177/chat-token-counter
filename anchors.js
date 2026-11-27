@@ -41,6 +41,7 @@ export function startAnchors(signal, history, preferences) {
   let previewTimer;
   let layoutFrame;
   let scrollFrame;
+  let columnWidth;
 
   const label = (turn) => excerpt(turn?.promptText || "", 140) || "Attachment";
   const rightSide = () => preferences.anchorSide === "right";
@@ -271,8 +272,13 @@ export function startAnchors(signal, history, preferences) {
     root.style.top = `${Math.max(8, Math.round(top + height * 0.35))}px`;
     const capacity = state.turns.length > 1 && height >= 172 ? Math.min(36, Math.floor((height * 0.62 - 30) / 13)) : 0;
     renderRail(capacity);
+    for (const { button, first, last } of markers) {
+      const name = first === last ? `Turn ${first + 1}: ${label(state.turns[first])}` : `Turns ${first + 1}–${last + 1}`;
+      if (button.getAttribute("aria-label") !== name) button.setAttribute("aria-label", name);
+    }
     renderPanel();
     updatePreview();
+    markCurrent();
   }
 
   function onLayout() {
@@ -282,15 +288,29 @@ export function startAnchors(signal, history, preferences) {
     });
   }
 
-  const resize = new ResizeObserver(onLayout);
+  const resize = new ResizeObserver((entries) => {
+    let changed = false;
+    for (const { target, contentRect } of entries) {
+      if (target === state.transcript && target !== state.scroller) {
+        if (columnWidth === contentRect.width) continue;
+        columnWidth = contentRect.width;
+      }
+      changed = true;
+    }
+    if (changed) onLayout();
+  });
 
   function sync() {
     const next = history.getSnapshot();
+    const previous = state;
     if (location.pathname !== route && next.transcript !== state.transcript) closeList(false, true);
     route = location.pathname;
-    if (next.scroller !== state.scroller || !scrollTarget) {
+    const geometryChanged = next.scroller !== state.scroller || next.transcript !== state.transcript;
+    const attachScroller = geometryChanged || !scrollTarget;
+    if (attachScroller) {
       scrollTarget?.removeEventListener("scroll", onScroll);
       resize.disconnect();
+      columnWidth = undefined;
       scrollTarget = next.scroller === document.scrollingElement ? document : next.scroller;
       scrollTarget?.addEventListener("scroll", onScroll, { passive: true, signal });
       if (next.scroller) resize.observe(next.scroller);
@@ -300,13 +320,10 @@ export function startAnchors(signal, history, preferences) {
     root.hidden = !state.scroller || !state.turns.length;
     if (pendingClose && !state.scanning) closeList(true);
     if (root.hidden) return;
-    if (!state.scanning && !state.navigating) layout();
-    else renderPanel();
-    for (const { button, first, last } of markers) {
-      const name = first === last ? `Turn ${first + 1}: ${label(state.turns[first])}` : `Turns ${first + 1}–${last + 1}`;
-      if (button.getAttribute("aria-label") !== name) button.setAttribute("aria-label", name);
-    }
-    markCurrent();
+    if (state.scanning || state.navigating) renderPanel();
+    else if (attachScroller || state.turns !== previous.turns || state.complete !== previous.complete ||
+        previous.scanning || previous.navigating) onLayout();
+    else onScroll();
   }
 
   launcher.addEventListener("click", () => {

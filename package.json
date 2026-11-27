@@ -1,10 +1,11 @@
 {
   "name": "chat-workbench",
-  "version": "2.8.3",
+  "version": "2.8.4",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild content.js --bundle --outfile=build/content.js --format=iife --loader:.wasm=binary"
+    "build": "esbuild content.js tokenizer.js --bundle --outdir=build --format=iife --loader:.wasm=binary",
+    "test": "node --test"
   },
   "devDependencies": {
     "esbuild": "^0.25.8"
